@@ -4,6 +4,7 @@ import '../governance/permissions.dart';
 import '../events/run_event.dart';
 import '../runtime/agent_spec.dart';
 import '../runtime/runner.dart';
+import 'skills.dart';
 import 'tool.dart';
 
 /// Exposes an [AgentSpec] as a tool (a subagent).
@@ -21,6 +22,11 @@ import 'tool.dart';
 /// Nesting is capped by `RunConfig.maxSubagentDepth`, concurrent
 /// background tasks by `RunConfig.maxBackgroundTasks`, and the parent's
 /// cost budget covers every subagent.
+///
+/// With [skills], the call takes a `skills` list: those skills'
+/// instructions are added to the subagent's system prompt, so it starts
+/// with them loaded ([SkillSet.preload]). Unknown and user-only names are
+/// refused before the subagent starts.
 class SubagentTool extends HarnessTool {
   final AgentSpec agent;
   final RunConfig config;
@@ -29,12 +35,16 @@ class SubagentTool extends HarnessTool {
   final String _description;
   final bool background;
 
+  /// Skills the caller may preload into the subagent.
+  final SkillSet? skills;
+
   SubagentTool({
     required this.agent,
     required this.name,
     required String description,
     this.config = const RunConfig(maxTurns: 15),
     this.background = false,
+    this.skills,
   }) : _description = description;
 
   @override
@@ -46,7 +56,7 @@ class SubagentTool extends HarnessTool {
           : _description;
 
   @override
-  Map<String, Object?> get inputSchema => const {
+  Map<String, Object?> get inputSchema => {
     'type': 'object',
     'properties': {
       'task': {
@@ -55,6 +65,14 @@ class SubagentTool extends HarnessTool {
             'A complete, self-contained description of the task, including '
             'all context the subagent needs — it cannot see this conversation.',
       },
+      if (skills != null)
+        'skills': {
+          'type': 'array',
+          'items': {'type': 'string'},
+          'description':
+              'Names of skills (from load_skill\'s list) the subagent starts '
+              'with loaded. Pick the ones the task needs.',
+        },
     },
     'required': ['task'],
   };
@@ -64,10 +82,13 @@ class SubagentTool extends HarnessTool {
       const ToolAnnotations(destructive: false, openWorld: true);
 
   @override
-  String displayLabel(Map<String, Object?> input) =>
-      background
-          ? 'Starting ${agent.name} in the background…'
-          : 'Delegating to ${agent.name}…';
+  String displayLabel(Map<String, Object?> input) {
+    final names = _names(input);
+    final using = names.isEmpty ? '' : ' (with ${names.join(', ')})';
+    return background
+        ? 'Starting ${agent.name} in the background$using…'
+        : 'Delegating to ${agent.name}$using…';
+  }
 
   @override
   Duration? get timeout => const Duration(minutes: 15);
@@ -82,6 +103,19 @@ class SubagentTool extends HarnessTool {
   ) async {
     final task = '${input['task'] ?? ''}'.trim();
     if (task.isEmpty) return ToolOutput.error('task must not be empty');
+    var preloaded = '';
+    final skillSet = skills;
+    final names = _names(input);
+    if (skillSet != null && names.isNotEmpty) {
+      final unknown = await skillSet.unknown(names);
+      if (unknown.isNotEmpty) {
+        return ToolOutput.error(
+          'No skill the subagent can load: ${unknown.join(', ')}. Use names '
+          'from load_skill\'s list, or leave skills out.',
+        );
+      }
+      preloaded = await skillSet.preload(names);
+    }
     final telemetry = context.telemetry;
     if (telemetry != null && telemetry.depth + 1 > telemetry.maxDepth) {
       return ToolOutput.error(
@@ -95,7 +129,13 @@ class SubagentTool extends HarnessTool {
       final label = '${agent.name}: ${_short(task)}';
       try {
         final taskId = start(label, (cancel) async {
-          final output = await _run(task, context, cancel, interactive: false);
+          final output = await _run(
+            task,
+            context,
+            cancel,
+            interactive: false,
+            preloaded: preloaded,
+          );
           if (output.isError) throw BackgroundTaskFailure(output.text);
           return output.text;
         });
@@ -108,7 +148,13 @@ class SubagentTool extends HarnessTool {
         return ToolOutput.error(e.message);
       }
     }
-    return _run(task, context, context.cancel, interactive: true);
+    return _run(
+      task,
+      context,
+      context.cancel,
+      interactive: true,
+      preloaded: preloaded,
+    );
   }
 
   Future<ToolOutput> _run(
@@ -116,10 +162,11 @@ class SubagentTool extends HarnessTool {
     ToolContext context,
     CancelToken cancel, {
     required bool interactive,
+    String preloaded = '',
   }) async {
     // Nobody can answer a background subagent's approval prompts, so they
     // are declined (its policy's "ask" becomes "deny").
-    final spec =
+    var spec =
         interactive
             ? agent
             : agent.copyWith(
@@ -128,6 +175,9 @@ class SubagentTool extends HarnessTool {
                 rules: agent.permissions.rules,
               ),
             );
+    if (preloaded.isNotEmpty) {
+      spec = spec.copyWith(instructions: '${spec.instructions}\n\n$preloaded');
+    }
     final run = const Runner().run(
       spec,
       input: AgentMessage.user(task),
@@ -176,6 +226,15 @@ class SubagentTool extends HarnessTool {
       ),
     };
   }
+
+  static List<String> _names(Map<String, Object?> input) =>
+      switch (input['skills']) {
+        final List<Object?> list => [
+          for (final n in list)
+            if ('$n'.trim().isNotEmpty) '$n'.trim(),
+        ],
+        _ => const [],
+      };
 
   static String _short(String text) {
     final line = text.split('\n').first.trim();

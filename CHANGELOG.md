@@ -7,6 +7,20 @@ types arrive only in major versions.
 
 Full documentation: [projects.kylecox.co.za/agentic_harness/docs](https://projects.kylecox.co.za/agentic_harness/docs/).
 
+## 2.2.0 - 2026-12-14
+
+### Added
+
+- Skill front matter beyond `name` and `description`: `when_to_use` (added to the index line), `argument-hint`, `arguments` (names for positional arguments), `disable-model-invocation`, `user-invocable` and `model`, on `Skill.whenToUse`, `argumentHint`, `argumentNames`, `modelInvocable`, `userInvocable` and `model`. Every front matter value is kept in `Skill.metadata`.
+- User-run skills. `Skill.render(arguments)` fills in `$ARGUMENTS`, `$ARGUMENTS[n]`, `$n` and named arguments (or appends `ARGUMENTS: …` when the instructions have no placeholder). `SkillSet.invoke(name, arguments:)` gives the message to send when a user types `/name …`, `SkillSet.userInvocable()` lists the skills for a host's menu, and `SkillSet.parseInvocation(text)` splits a `/name arguments` message.
+- `SubagentTool(skills:)`: the call takes a `skills` list, and those skills' instructions are added to the subagent's system prompt so it starts with them loaded (`SkillSet.preload`). Unknown or user-only names are refused before the subagent starts.
+
+### Changed
+
+- Skills with `disable-model-invocation: true` stay out of the `load_skill` index, and `load_skill` refuses them. A `SkillSet` holding only such skills offers no tools.
+- `SKILL.md` front matter unescapes quoted values the way YAML does: `\"` and `\\` (and `\n`, `\t`) in double quotes, `''` in single quotes. Before, the backslashes were kept.
+- Loading the same skill twice in one run returns a short note instead of the whole skill again; `load_skill` takes `reload: true` for when the earlier copy is no longer in view (after compaction, for example).
+
 ## 2.1.0 - 2026-11-09
 
 ### Added

@@ -27,6 +27,35 @@ final class Skill {
   /// Paths of the skill's extra files (references, templates, examples).
   final List<String> files;
 
+  /// Extra trigger phrases or example requests, appended to [description]
+  /// in the index (front matter `when_to_use`, at most 1024 characters).
+  final String? whenToUse;
+
+  /// What to type after the skill's name when a user runs it, for example
+  /// `[topic]` (front matter `argument-hint`). Shown by hosts only.
+  final String? argumentHint;
+
+  /// Names for positional arguments, so the instructions can say `$topic`
+  /// instead of `$0` (front matter `arguments`, space-separated).
+  final List<String> argumentNames;
+
+  /// Whether the model may load the skill on its own. False keeps it out
+  /// of the index and makes `load_skill` refuse it: only a user runs it
+  /// (front matter `disable-model-invocation: true`), for workflows with
+  /// side effects or ones the user wants to time.
+  final bool modelInvocable;
+
+  /// Whether a user may run the skill by name (front matter
+  /// `user-invocable: false` hides it from hosts' skill menus).
+  final bool userInvocable;
+
+  /// A model the host may use when the user runs the skill (front matter
+  /// `model`). Advisory: the harness doesn't switch models itself.
+  final String? model;
+
+  /// Every front matter value, including keys the harness doesn't use.
+  final Map<String, String> metadata;
+
   final Future<String> Function(String path)? _read;
 
   Skill({
@@ -34,6 +63,13 @@ final class Skill {
     required this.description,
     required this.instructions,
     this.files = const [],
+    this.whenToUse,
+    this.argumentHint,
+    this.argumentNames = const [],
+    this.modelInvocable = true,
+    this.userInvocable = true,
+    this.model,
+    this.metadata = const {},
     Future<String> Function(String path)? readFile,
   }) : _read = readFile {
     if (!validName.hasMatch(name)) {
@@ -46,7 +82,25 @@ final class Skill {
         'Describe when to use the skill in at most 1024 characters',
       );
     }
+    if ((whenToUse?.length ?? 0) > 1024) {
+      throw ArgumentError.value(
+        whenToUse,
+        'whenToUse',
+        'Keep when_to_use to at most 1024 characters',
+      );
+    }
+    for (final arg in argumentNames) {
+      if (!_argName.hasMatch(arg)) {
+        throw ArgumentError.value(
+          arg,
+          'argumentNames',
+          'Use letters, digits and _, starting with a letter',
+        );
+      }
+    }
   }
+
+  static final _argName = RegExp(r'^[A-Za-z][A-Za-z0-9_]{0,31}$');
 
   /// A skill whose files are held in memory.
   factory Skill.withFiles({
@@ -54,11 +108,23 @@ final class Skill {
     required String description,
     required String instructions,
     Map<String, String> files = const {},
+    String? whenToUse,
+    String? argumentHint,
+    List<String> argumentNames = const [],
+    bool modelInvocable = true,
+    bool userInvocable = true,
+    String? model,
   }) => Skill(
     name: name,
     description: description,
     instructions: instructions,
     files: files.keys.toList()..sort(),
+    whenToUse: whenToUse,
+    argumentHint: argumentHint,
+    argumentNames: argumentNames,
+    modelInvocable: modelInvocable,
+    userInvocable: userInvocable,
+    model: model,
     readFile: (path) async => files[path]!,
   );
 
@@ -77,14 +143,108 @@ final class Skill {
         'SKILL.md needs front matter with a name and a description',
       );
     }
+    String? opt(String key) {
+      final v = meta[key]?.trim();
+      return v == null || v.isEmpty ? null : v;
+    }
+
     return Skill(
       name: name,
       description: description,
       instructions: body.trim(),
       files: files,
+      whenToUse: opt('when_to_use') ?? opt('when-to-use'),
+      argumentHint: opt('argument-hint'),
+      argumentNames: _list(opt('arguments')),
+      modelInvocable: !_isTrue(meta['disable-model-invocation']),
+      userInvocable: !_isFalse(meta['user-invocable']),
+      model: switch (opt('model')) {
+        null || 'inherit' => null,
+        final m => m,
+      },
+      metadata: Map.unmodifiable(meta),
       readFile: readFile,
     );
   }
+
+  static bool _isTrue(String? v) => v?.trim().toLowerCase() == 'true';
+  static bool _isFalse(String? v) => v?.trim().toLowerCase() == 'false';
+
+  /// A space- or comma-separated list, or a `[a, b]` flow list.
+  static List<String> _list(String? value) {
+    if (value == null) return const [];
+    var v = value.trim();
+    if (v.startsWith('[') && v.endsWith(']')) v = v.substring(1, v.length - 1);
+    return [
+      for (final part in v.split(RegExp(r'[\s,]+')))
+        if (part.replaceAll(RegExp('^["\']|["\']\$'), '').isNotEmpty)
+          part.replaceAll(RegExp('^["\']|["\']\$'), ''),
+    ];
+  }
+
+  /// The line the index shows: [description], then [whenToUse], on one
+  /// line and at most [maxChars] long.
+  String indexText({int maxChars = 1536}) {
+    final text = _oneLine(
+      whenToUse == null ? description : '$description $whenToUse',
+    );
+    return text.length <= maxChars
+        ? text
+        : '${text.substring(0, maxChars - 1)}…';
+  }
+
+  /// The instructions with [arguments] (what the user typed after the
+  /// skill's name) filled in.
+  ///
+  /// `$ARGUMENTS` is the whole text, `$ARGUMENTS[n]` and `$n` (a single
+  /// digit, counted from 0) the nth argument, and `$name` the argument at
+  /// that name's position in [argumentNames]. Arguments are split on
+  /// spaces; quotes keep words together. When the instructions use none of
+  /// these and [arguments] isn't empty, they are appended as
+  /// `ARGUMENTS: …`.
+  String render([String arguments = '']) {
+    final args = splitArguments(arguments);
+    String at(int i) => i < args.length ? args[i] : '';
+    var used = false;
+    final names = {
+      for (var i = 0; i < argumentNames.length; i++) argumentNames[i]: i,
+    };
+    final pattern = RegExp(
+      r'\$ARGUMENTS\[(\d+)\]|\$ARGUMENTS(?![A-Za-z0-9_\[])|\$(\d)(?![A-Za-z0-9_])'
+      r'|\$([A-Za-z][A-Za-z0-9_]*)(?![A-Za-z0-9_])',
+    );
+    final out = instructions.replaceAllMapped(pattern, (m) {
+      if (m.group(1) case final n?) {
+        used = true;
+        return at(int.parse(n));
+      }
+      if (m.group(2) case final n?) {
+        used = true;
+        return at(int.parse(n));
+      }
+      if (m.group(3) case final name?) {
+        final i = names[name];
+        if (i == null) return m.group(0)!;
+        used = true;
+        return at(i);
+      }
+      used = true;
+      return arguments.trim();
+    });
+    if (used || arguments.trim().isEmpty) return out;
+    return '$out\n\nARGUMENTS: ${arguments.trim()}';
+  }
+
+  /// Splits [text] on whitespace, keeping `"quoted words"` and
+  /// `'quoted words'` together (without the quotes).
+  static List<String> splitArguments(String text) => [
+    for (final m in RegExp(
+      r'"([^"]*)"|'
+      "'([^']*)'"
+      r'|(\S+)',
+    ).allMatches(text))
+      m.group(1) ?? m.group(2) ?? m.group(3)!,
+  ];
 
   static final validName = RegExp(r'^[a-z0-9][a-z0-9-]{0,63}$');
 
@@ -133,9 +293,24 @@ final class Skill {
         value =
             (value.startsWith('>') ? block.join(' ') : block.join('\n')).trim();
       } else if (value.length >= 2 &&
-          ((value.startsWith('"') && value.endsWith('"')) ||
-              (value.startsWith("'") && value.endsWith("'")))) {
-        value = value.substring(1, value.length - 1);
+          value.startsWith('"') &&
+          value.endsWith('"')) {
+        // YAML double quotes: backslash escapes.
+        value = value
+            .substring(1, value.length - 1)
+            .replaceAllMapped(
+              RegExp(r'\\(.)'),
+              (m) => switch (m[1]) {
+                'n' => '\n',
+                't' => '\t',
+                final c => c!,
+              },
+            );
+      } else if (value.length >= 2 &&
+          value.startsWith("'") &&
+          value.endsWith("'")) {
+        // YAML single quotes: '' is a quote.
+        value = value.substring(1, value.length - 1).replaceAll("''", "'");
       }
       meta[line.substring(0, colon).trim()] = value;
     }
@@ -222,10 +397,86 @@ class SkillSet implements ToolProvider {
   /// Reads the sources again on the next run.
   void reload() => _loaded = null;
 
+  /// Skills a user can run by name (for a host's `/` menu), sorted.
+  Future<List<Skill>> userInvocable() async =>
+      (await skills()).values.where((s) => s.userInvocable).toList()
+        ..sort((a, b) => a.name.compareTo(b.name));
+
+  /// The text to send as the user's message when they run skill [name]
+  /// with [arguments] (for example `/summarize last week`): the rendered
+  /// instructions, headed by the skill's name, with its file list.
+  ///
+  /// Works for user-only skills too. Throws [ArgumentError] when there is
+  /// no such skill or it isn't [Skill.userInvocable].
+  Future<String> invoke(String name, {String arguments = ''}) async {
+    final skill = (await skills())[name];
+    if (skill == null || !skill.userInvocable) {
+      throw ArgumentError.value(name, 'name', 'No skill a user can run');
+    }
+    final args = arguments.trim();
+    return _cap(
+      _withFiles(
+        skill,
+        '# Skill: ${skill.name}${args.isEmpty ? '' : ' $args'}\n\n'
+        '${skill.render(args)}',
+      ),
+    );
+  }
+
+  /// Instructions for skills [names], to put in a subagent's system prompt
+  /// so it starts with them loaded. Unknown and user-only skills are
+  /// skipped (see [unknown]); returns an empty string when none is left.
+  Future<String> preload(Iterable<String> names) async {
+    final all = await skills();
+    final blocks = <String>[];
+    for (final name in {...names}) {
+      final skill = all[name];
+      if (skill == null || !skill.modelInvocable) continue;
+      blocks.add(
+        _withFiles(skill, '# Skill: ${skill.name}\n\n${skill.instructions}'),
+      );
+    }
+    if (blocks.isEmpty) return '';
+    return _cap(
+      'These skills are loaded for this task. Follow them.\n\n'
+      '${blocks.join('\n\n---\n\n')}',
+    );
+  }
+
+  /// Which of [names] [preload] would skip.
+  Future<List<String>> unknown(Iterable<String> names) async {
+    final all = await skills();
+    return [
+      for (final name in {...names})
+        if (!(all[name]?.modelInvocable ?? false)) name,
+    ];
+  }
+
+  /// Splits a `/name arguments` message. Null when [text] doesn't start
+  /// with a slash and a valid skill name.
+  static ({String name, String arguments})? parseInvocation(String text) {
+    final m = RegExp(
+      r'^/([a-z0-9][a-z0-9-]{0,63})(?:\s+([\s\S]*))?$',
+    ).firstMatch(text.trim());
+    if (m == null) return null;
+    return (name: m.group(1)!, arguments: (m.group(2) ?? '').trim());
+  }
+
+  static String _withFiles(Skill skill, String text) {
+    final files = skill.files.where((f) => !_control.hasMatch(f)).toList();
+    if (files.isEmpty) return text;
+    return '$text\n\nFiles in this skill (read them with read_skill_file '
+        'when the instructions call for them):\n'
+        '${files.map((f) => '- $f').join('\n')}';
+  }
+
+  /// `RunState` key holding the names of skills loaded in the run.
+  static const loadedRunStateKey = 'agentic_harness.skills.loaded';
+
   @override
   Future<List<HarnessTool>> listTools() async {
     final skills = await this.skills();
-    if (skills.isEmpty) return const [];
+    if (!skills.values.any((s) => s.modelInvocable)) return const [];
     return [
       _LoadSkillTool(this, _index(skills.values)),
       _ReadSkillFileTool(this),
@@ -237,7 +488,8 @@ class SkillSet implements ToolProvider {
     var chars = 0;
     var left = 0;
     for (final s in skills) {
-      final line = '- ${s.name}: ${_oneLine(s.description)}';
+      if (!s.modelInvocable) continue;
+      final line = '- ${s.name}: ${s.indexText()}';
       if (chars + line.length > maxIndexChars) {
         left++;
         continue;
@@ -252,9 +504,6 @@ class SkillSet implements ToolProvider {
     }
     return lines.join('\n');
   }
-
-  static String _oneLine(String text) =>
-      text.replaceAll(RegExp(r'[\x00-\x1f\x7f]+'), ' ').trim();
 
   String _cap(String text) =>
       text.length <= maxContentChars
@@ -282,6 +531,12 @@ class _LoadSkillTool extends HarnessTool {
     'type': 'object',
     'properties': {
       'name': {'type': 'string', 'description': 'The skill to load.'},
+      'reload': {
+        'type': 'boolean',
+        'description':
+            'Load it again even if it was loaded earlier in this run (when '
+            'its instructions are no longer in view).',
+      },
     },
     'required': ['name'],
   };
@@ -303,23 +558,40 @@ class _LoadSkillTool extends HarnessTool {
   ) async {
     final skills = await set.skills();
     final skill = skills['${input['name']}'];
-    if (skill == null) {
+    if (skill == null || !skill.modelInvocable) {
+      final available = [
+        for (final s in skills.values)
+          if (s.modelInvocable) s.name,
+      ]..sort();
       return ToolOutput.error(
-        'No skill named "${input['name']}". Available: '
-        '${(skills.keys.toList()..sort()).join(', ')}.',
+        skill == null
+            ? 'No skill named "${input['name']}". Available: '
+                '${available.join(', ')}.'
+            : 'The ${skill.name} skill can only be run by the user. '
+                'Available: ${available.join(', ')}.',
       );
     }
-    final buffer = StringBuffer('# Skill: ${skill.name}\n\n')
-      ..write(skill.instructions);
-    if (skill.files.isNotEmpty) {
-      buffer.write(
-        '\n\nFiles in this skill (read them with read_skill_file when the '
-        'instructions call for them):\n'
-        '${skill.files.where((f) => !_control.hasMatch(f)).map((f) => '- $f').join('\n')}',
+    final loaded =
+        context.runState.putIfAbsent(
+              SkillSet.loadedRunStateKey,
+              () => <String>{},
+            )
+            as Set<String>;
+    if (input['reload'] != true && !loaded.add(skill.name)) {
+      return ToolOutput.text(
+        'The ${skill.name} skill is already loaded earlier in this run; '
+        'follow it. If its instructions are no longer in view, call '
+        'load_skill again with reload: true.',
+        structured: {'skill': skill.name, 'alreadyLoaded': true},
       );
     }
     return ToolOutput.text(
-      set._cap(buffer.toString()),
+      set._cap(
+        SkillSet._withFiles(
+          skill,
+          '# Skill: ${skill.name}\n\n${skill.instructions}',
+        ),
+      ),
       structured: {
         'skill': skill.name,
         'files': skill.files.where((f) => !_control.hasMatch(f)).toList(),
@@ -385,3 +657,6 @@ class _ReadSkillFileTool extends HarnessTool {
 }
 
 final _control = RegExp(r'[\x00-\x1f\x7f]');
+
+String _oneLine(String text) =>
+    text.replaceAll(RegExp(r'[\x00-\x1f\x7f]+'), ' ').trim();

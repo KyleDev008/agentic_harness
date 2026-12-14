@@ -43,6 +43,15 @@ void main() {
       );
     });
 
+    test('quoted values are unescaped like YAML', () {
+      final skill = Skill.fromMarkdown(
+        '---\nname: q\ndescription: "Say \\"hi\\" \\\\ bye"\n'
+        "when_to_use: 'it''s time'\n---\nBody",
+      );
+      expect(skill.description, r'Say "hi" \ bye');
+      expect(skill.whenToUse, "it's time");
+    });
+
     test('names and descriptions are validated', () {
       expect(
         () => Skill(name: 'Bad Name', description: 'x', instructions: ''),
@@ -151,6 +160,199 @@ void main() {
       // Loading a skill doesn't make the standard mode block open-world
       // calls afterwards.
       expect(model.lastToolResults(2).single.text, 'page');
+    });
+  });
+
+  group('Skill front matter and arguments', () {
+    test('parses the optional fields', () {
+      final skill = Skill.fromMarkdown(
+        '---\nname: standup\ndescription: Write a standup update.\n'
+        'when_to_use: "Daily standup, status update"\n'
+        'argument-hint: "[team] [day]"\narguments: team day\n'
+        'disable-model-invocation: true\nmodel: claude-haiku-5-5\n'
+        'license: MIT\n---\nTeam \$team on \$day.\n',
+      );
+      expect(skill.whenToUse, 'Daily standup, status update');
+      expect(skill.argumentHint, '[team] [day]');
+      expect(skill.argumentNames, ['team', 'day']);
+      expect(skill.modelInvocable, isFalse);
+      expect(skill.userInvocable, isTrue);
+      expect(skill.model, 'claude-haiku-5-5');
+      expect(skill.metadata['license'], 'MIT');
+      expect(
+        Skill.fromMarkdown(
+          '---\nname: a\ndescription: A.\nuser-invocable: false\n'
+          'model: inherit\narguments: [x, y]\n---\nBody',
+        ),
+        isA<Skill>()
+            .having((s) => s.userInvocable, 'userInvocable', isFalse)
+            .having((s) => s.model, 'model', isNull)
+            .having((s) => s.argumentNames, 'argumentNames', ['x', 'y']),
+      );
+    });
+
+    test('render fills in arguments', () {
+      Skill body(String text, [List<String> names = const []]) => Skill(
+        name: 's',
+        description: 'S.',
+        instructions: text,
+        argumentNames: names,
+      );
+      expect(
+        body(
+          'All: \$ARGUMENTS. First: \$0, second: \$ARGUMENTS[1].',
+        ).render('"big team" monday'),
+        'All: "big team" monday. First: big team, second: monday.',
+      );
+      expect(
+        body('Team \$team, \$HOME stays, \$9 empty.', ['team']).render('ops'),
+        'Team ops, \$HOME stays,  empty.',
+      );
+      expect(
+        body('No placeholders.').render('x y'),
+        'No placeholders.\n\nARGUMENTS: x y',
+      );
+      expect(body('Costs \$50.').render(), 'Costs \$50.');
+    });
+
+    test('the index adds when_to_use and skips user-only skills', () async {
+      final set = SkillSet(
+        skills: [
+          Skill(
+            name: 'research',
+            description: 'Research a topic.',
+            whenToUse: 'When asked to look something up.',
+            instructions: 'Cite sources.',
+          ),
+          Skill(
+            name: 'deploy',
+            description: 'Deploy the site.',
+            instructions: 'Run the deploy.',
+            modelInvocable: false,
+          ),
+        ],
+      );
+      final load = (await set.listTools()).first;
+      expect(
+        load.description,
+        contains('- research: Research a topic. When asked to look'),
+      );
+      expect(load.description, isNot(contains('deploy')));
+      final refused = await load.call({'name': 'deploy'}, ctx());
+      expect(refused.isError, isTrue);
+      expect(refused.text, contains('only be run by the user'));
+
+      expect((await set.userInvocable()).map((s) => s.name), [
+        'deploy',
+        'research',
+      ]);
+      expect(
+        await set.invoke('deploy', arguments: 'staging'),
+        '# Skill: deploy staging\n\nRun the deploy.\n\nARGUMENTS: staging',
+      );
+      expect(() => set.invoke('missing'), throwsArgumentError);
+    });
+
+    test('only user-only skills means no tools', () async {
+      final set = SkillSet(
+        skills: [
+          Skill(
+            name: 'deploy',
+            description: 'Deploy.',
+            instructions: 'Go.',
+            modelInvocable: false,
+          ),
+        ],
+      );
+      expect(await set.listTools(), isEmpty);
+      expect(await set.userInvocable(), hasLength(1));
+    });
+
+    test('a second load in one run is short unless reload is set', () async {
+      final load = (await SkillSet(skills: [refunds]).listTools()).first;
+      final c = ctx();
+      expect(
+        (await load.call({'name': 'refunds'}, c)).text,
+        contains('Refunds over R500'),
+      );
+      final again = await load.call({'name': 'refunds'}, c);
+      expect(again.text, contains('already loaded'));
+      expect(again.text, isNot(contains('Refunds over R500')));
+      expect(
+        (await load.call({'name': 'refunds', 'reload': true}, c)).text,
+        contains('Refunds over R500'),
+      );
+      // Another run starts fresh.
+      expect(
+        (await load.call({'name': 'refunds'}, ctx())).text,
+        contains('Refunds over R500'),
+      );
+    });
+
+    test('parseInvocation splits /name arguments', () {
+      expect(SkillSet.parseInvocation('/standup ops monday'), (
+        name: 'standup',
+        arguments: 'ops monday',
+      ));
+      expect(SkillSet.parseInvocation('  /standup  '), (
+        name: 'standup',
+        arguments: '',
+      ));
+      expect(SkillSet.parseInvocation('/Bad'), isNull);
+      expect(SkillSet.parseInvocation('hello /standup'), isNull);
+    });
+  });
+
+  group('SubagentTool skills', () {
+    test('preloads skills into the subagent prompt', () async {
+      final child = FakeModelClient([FakeTurn.text('done')]);
+      final set = SkillSet(skills: [invoices, refunds]);
+      final tool = SubagentTool(
+        agent: AgentSpec(name: 'helper', instructions: 'Base.', model: child),
+        name: 'delegate_task',
+        description: 'Delegate.',
+        skills: set,
+      );
+      final props = tool.inputSchema['properties'] as Map;
+      expect(props.containsKey('skills'), isTrue);
+      expect(
+        tool.displayLabel({
+          'task': 't',
+          'skills': ['refunds'],
+        }),
+        'Delegating to helper (with refunds)…',
+      );
+
+      final out = await tool.call({
+        'task': 'Handle the refund',
+        'skills': ['refunds', 'invoices'],
+      }, ctx());
+      expect(out.text, 'done');
+      final system = child.requests.single.system!;
+      expect(system, startsWith('Base.\n\nThese skills are loaded'));
+      expect(system, contains('Refunds over R500 need a manager.'));
+      expect(system, contains('# Skill: invoices'));
+      expect(system, contains('- template.md'));
+
+      final bad = await tool.call({
+        'task': 'x',
+        'skills': ['payroll'],
+      }, ctx());
+      expect(bad.isError, isTrue);
+      expect(bad.text, contains('payroll'));
+    });
+
+    test('without a skill set there is no skills input', () {
+      final tool = SubagentTool(
+        agent: AgentSpec(
+          name: 'helper',
+          instructions: 'Base.',
+          model: FakeModelClient([]),
+        ),
+        name: 'd',
+        description: 'D',
+      );
+      expect((tool.inputSchema['properties'] as Map).keys, ['task']);
     });
   });
 
